@@ -2,30 +2,50 @@ import streamlit as st
 import pandas as pd
 import requests
 from datetime import datetime, date
-import os
+import gspread
+from google.oauth2.service_account import Credentials
 
-# --- CONFIGURACIÓN DE LA PÁGINA ---
+# --- CONFIGURACIÓN ---
 st.set_page_config(page_title="Inventario Farmacia", page_icon="💊", layout="wide")
-
-ARCHIVO_CSV = "inventario_local.csv"
 COLUMNAS = ["id_lote", "nombre_medicamento", "lote", "cantidad", "fecha_vencimiento", "precio"]
 
-# --- FUNCIONES DE DATOS (Inicialmente local en CSV para probar rápido) ---
+SHEET_ID = st.secrets["SHEET_ID"]
+TELEGRAM_TOKEN = st.secrets["TELEGRAM_TOKEN"]
+TELEGRAM_CHAT_ID = st.secrets["TELEGRAM_CHAT_ID"]
+
+# --- CONEXIÓN A GOOGLE SHEETS ---
+def obtener_hoja():
+    scopes = [
+        "https://www.googleapis.com/auth/spreadsheets",
+        "https://www.googleapis.com/auth/drive"
+    ]
+    creds_dict = dict(st.secrets["gcp_service_account"])
+    creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
+    client = gspread.authorize(creds)
+    return client.open_by_key(SHEET_ID).sheet1
+
 def cargar_datos():
-    if os.path.exists(ARCHIVO_CSV):
-        df = pd.read_csv(ARCHIVO_CSV)
-        for col in COLUMNAS:
-            if col not in df.columns:
-                df[col] = ""
-        return df[COLUMNAS]
-    return pd.DataFrame(columns=COLUMNAS)
+    hoja = obtener_hoja()
+    records = hoja.get_all_records()
+    if not records:
+        return pd.DataFrame(columns=COLUMNAS)
+    df = pd.DataFrame(records)
+    for col in COLUMNAS:
+        if col not in df.columns:
+            df[col] = ""
+    df["cantidad"] = pd.to_numeric(df["cantidad"], errors="coerce").fillna(0).astype(int)
+    df["precio"] = pd.to_numeric(df["precio"], errors="coerce").fillna(0.0)
+    return df[COLUMNAS]
 
 def guardar_datos(df):
-    df.to_csv(ARCHIVO_CSV, index=False)
+    hoja = obtener_hoja()
+    hoja.clear()
+    datos = [COLUMNAS] + df[COLUMNAS].astype(str).values.tolist()
+    hoja.update("A1", datos)
 
 def calcular_estado(fecha_str):
     try:
-        fecha_venc = datetime.strptime(str(fecha_str), "%Y-%m-%d").date()
+        fecha_venc = datetime.strptime(str(fecha_str).strip(), "%Y-%m-%d").date()
         dias = (fecha_venc - date.today()).days
         if dias < 0:
             return dias, f"🔴 VENCIDO ({abs(dias)} d)"
@@ -38,19 +58,18 @@ def calcular_estado(fecha_str):
     except Exception:
         return 9999, "⚪ Fecha inválida"
 
-def enviar_alerta_telegram(token, chat_id, mensaje):
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {"chat_id": chat_id, "text": mensaje, "parse_mode": "Markdown"}
+def enviar_alerta_telegram(mensaje):
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": mensaje, "parse_mode": "Markdown"}
     resp = requests.post(url, json=payload, timeout=15)
     return resp.status_code == 200
 
 # --- INTERFAZ PRINCIPAL ---
 st.title("💊 Control de Inventario - Farmacia")
-st.caption("Registro de lotes, stock, semáforo de vencimientos y alertas por Telegram")
+st.caption("Conectado en tiempo real a Google Sheets y alertas por Telegram")
 
 df = cargar_datos()
 
-# Barra lateral: Registro de nuevo medicamento
 with st.sidebar:
     st.header("➕ Registrar Medicamento")
     with st.form("form_registro", clear_on_submit=True):
@@ -76,13 +95,11 @@ with st.sidebar:
                 }])
                 df = pd.concat([df, nueva_fila], ignore_index=True)
                 guardar_datos(df)
-                st.success(f"Guardado: {nombre} (Lote {lote})")
+                st.success(f"Guardado en Google Sheets: {nombre}")
                 st.rerun()
 
     st.divider()
     st.header("🔔 Alerta Manual a Telegram")
-    token_input = st.text_input("Token del Bot", value="9166892212:AAEmH5DdT_giISH1zU86dPXcRZg6QnZQBP0", type="password")
-    chat_id_input = st.text_input("Chat ID", value="1549972026")
     if st.button("Enviar alertas de vencimiento ahora", use_container_width=True):
         if df.empty:
             st.warning("No hay medicamentos registrados.")
@@ -94,20 +111,18 @@ with st.sidebar:
                     alertas.append(f"• *{row['nombre_medicamento']}* (Lote: {row['lote']}) | Stock: {row['cantidad']} | {estado}")
             if alertas:
                 texto = "🚨 *ALERTA DE VENCIMIENTO - INVENTARIO*\n\n" + "\n".join(alertas)
-                if enviar_alerta_telegram(token_input, chat_id_input, texto):
+                if enviar_alerta_telegram(texto):
                     st.success("¡Alerta enviada a Telegram!")
                 else:
                     st.error("Error al enviar. Revisa el token o Chat ID.")
             else:
                 st.info("No hay medicamentos con 60 días o menos para vencer.")
 
-# Panel principal: Métricas y Tabla
 if not df.empty:
     estados = df["fecha_vencimiento"].apply(calcular_estado)
     df["dias_restantes"] = [e[0] for e in estados]
     df["estado"] = [e[1] for e in estados]
 
-    # Resumen superior
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Total de lotes", len(df))
     col2.metric("Unidades en stock", int(df["cantidad"].sum()))
@@ -116,7 +131,6 @@ if not df.empty:
 
     st.divider()
 
-    # Buscador
     busqueda = st.text_input("🔍 Buscar medicamento o lote:")
     df_vista = df.copy()
     if busqueda:
@@ -125,7 +139,6 @@ if not df.empty:
             df_vista["lote"].str.contains(busqueda, case=False, na=False)
         ]
 
-    # Ordenar por más próximo a vencer
     df_vista = df_vista.sort_values(by="dias_restantes")
     st.dataframe(
         df_vista[["id_lote", "nombre_medicamento", "lote", "cantidad", "fecha_vencimiento", "precio", "estado"]],
@@ -133,7 +146,6 @@ if not df.empty:
         hide_index=True
     )
 
-    # Sección rápida para descontar stock (venta)
     st.subheader("📉 Descontar Stock (Venta / Salida)")
     c1, c2, c3 = st.columns([3, 1, 1])
     opciones = [f"{r['id_lote']} | {r['nombre_medicamento']} (Lote: {r['lote']} - Stock: {r['cantidad']})" for _, r in df.iterrows()]
@@ -148,7 +160,7 @@ if not df.empty:
         else:
             df.at[idx, "cantidad"] = stock_actual - int(cant_desc)
             guardar_datos(df)
-            st.success("Stock actualizado.")
+            st.success("Stock actualizado en Google Sheets.")
             st.rerun()
 else:
-    st.info("Tu inventario está vacío. Usa el formulario de la izquierda para registrar tu primer medicamento.")
+    st.info("Tu inventario en Google Sheets está vacío. Usa el formulario de la izquierda para registrar tu primer medicamento.")
